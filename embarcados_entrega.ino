@@ -44,52 +44,99 @@ const int PINO_SERVO = 17;
 BluetoothSerial SerialBT;
 
 // ============================================================================
-// 2. ESTADO GLOBAL COMPARTILHADO ENTRE TASKS
+// 2. ENUMERAÇÕES, ESTRUTURAS E TABELA DA MÁQUINA DE ESTADOS
 // ============================================================================
 
-enum EstadoJogo {
-  AGUARDANDO_CONEXAO,
-  DESAFIO_1_SENHA,
-  DESAFIO_2_GENIUS,
-  DESAFIO_3_ULTRASSOM,
-  DESAFIO_4_EQUACAO,
-  VITORIA_FINAL
+typedef enum {
+    AGUARDANDO_CONEXAO,
+    DESAFIO_1_SENHA,
+    DESAFIO_2_GENIUS,
+    DESAFIO_3_ULTRASSOM,
+    DESAFIO_4_EQUACAO,
+    VITORIA_FINAL,
+    NUM_ESTADOS
+} EstadoJogo;
+
+typedef enum {
+    EV_CONECTADO,
+    EV_SUCESSO,
+    EV_FALHA,
+    NUM_EVENTOS
+} Evento;
+
+typedef enum {
+    NENHUMA,
+    A_CONECTADO,
+    A_SUCESSO_D1,
+    A_ERRO_D1,
+    A_SUCESSO_D2,
+    A_ERRO_D2,
+    A_SUCESSO_D3,
+    A_ERRO_D3,
+    A_SUCESSO_D4,
+    A_ERRO_D4
+} Acao;
+
+typedef struct {
+    EstadoJogo proximo;
+    Acao       acao;
+} Transicao;
+
+// Estado Global e Primitivos de Sincronismo RTOS
+EstadoJogo estadoAtual = AGUARDANDO_CONEXAO;
+SemaphoreHandle_t xMutexEstado;   // Protege estadoAtual
+SemaphoreHandle_t xMutexLCD;      // Protege o LCD (Recurso Compartilhado)
+
+// Filas de Comunicação Inter-Task
+QueueHandle_t xFilaTeclado;   // char -> TaskJogo
+QueueHandle_t xFilaBT;        // String* -> TaskBluetooth
+
+// Tabela de Transições (Matriz de Decisão)
+Transicao tabela[NUM_ESTADOS][NUM_EVENTOS] = {
+    /* EV_CONECTADO                      EV_SUCESSO                         EV_FALHA */
+    /* AGUARDANDO_CONEXAO */ {{DESAFIO_1_SENHA, A_CONECTADO},     {AGUARDANDO_CONEXAO, NENHUMA},     {AGUARDANDO_CONEXAO, NENHUMA}},
+    /* DESAFIO_1_SENHA    */ {{DESAFIO_1_SENHA, NENHUMA},        {DESAFIO_2_GENIUS, A_SUCESSO_D1},  {DESAFIO_1_SENHA, A_ERRO_D1}},
+    /* DESAFIO_2_GENIUS   */ {{DESAFIO_2_GENIUS, NENHUMA},       {DESAFIO_3_ULTRASSOM, A_SUCESSO_D2},{DESAFIO_2_GENIUS, A_ERRO_D2}},
+    /* DESAFIO_3_ULTRASSOM*/ {{DESAFIO_3_ULTRASSOM, NENHUMA},    {DESAFIO_4_EQUACAO, A_SUCESSO_D3}, {DESAFIO_3_ULTRASSOM, A_ERRO_D3}},
+    /* DESAFIO_4_EQUACAO  */ {{DESAFIO_4_EQUACAO, NENHUMA},      {VITORIA_FINAL, A_SUCESSO_D4},     {DESAFIO_4_EQUACAO, A_ERRO_D4}},
+    /* VITORIA_FINAL      */ {{VITORIA_FINAL, NENHUMA},          {VITORIA_FINAL, NENHUMA},          {VITORIA_FINAL, NENHUMA}}
 };
 
-// Variável de estado protegida por mutex
-volatile EstadoJogo estadoAtual = AGUARDANDO_CONEXAO;
-SemaphoreHandle_t xMutexEstado;   // protege estadoAtual
-SemaphoreHandle_t xMutexLCD;      // protege o LCD (recurso compartilhado)
+// ============================================================================
+// 3. VARIÁVEIS GLOBAIS DOS DESAFIOS
+// ============================================================================
 
-// Filas de comunicação entre tasks
-QueueHandle_t xFilaTeclado;   // char -> TaskJogo
-QueueHandle_t xFilaBT;        // String* -> TaskBluetooth (ponteiro para evitar cópia)
-
-// Variáveis: Desafio 1
+// Desafio 1
 const String SENHA_CORRETA   = "1386";
 String       entradaD1       = "";
 
-// Variáveis: Desafio 2
+// Desafio 2
 const int TAMANHO_SEQUENCIA = 4;
 int  sequenciaGerada[TAMANHO_SEQUENCIA];
 int  passoAtualJogador  = 0;
 bool aguardandoJogador  = false;
 
-// Variáveis: Desafio 3
+// Desafio 3
 const float        DISTANCIA_MIN    = 10.0;
 const float        DISTANCIA_MAX    = 30.0;
 const TickType_t   TICKS_ALVO       = pdMS_TO_TICKS(5000);
 TickType_t         tickInicioUltra  = 0;
 bool               contandoTempoUltra = false;
 
-// Variáveis: Desafio 4
+// Desafio 4
 const String EQUACAO_FIXA      = "DESAFIO: Resolva a integral definida:\n ∫(-4 a 4) (5x³ - 2x) dx";
 const String RESPOSTA_CORRETA  = "0";
 String       entradaD4         = "";
-bool         desafioEnviadoBT  = false;
+
+// Declarar protótipos para evitar erros de compilação cruzada
+void mostrarTelaD1();
+void mostrarTelaD4();
+void iniciarJogoGenius();
+void executar_acao(Acao a);
+void disparar_evento(Evento ev);
 
 // ============================================================================
-// 3. FUNÇÕES AUXILIARES DE LCD (sempre chamadas com mutex)
+// 4. FUNÇÕES AUXILIARES DE LCD (Protegidas por Mutex)
 // ============================================================================
 
 void lcdPrint(int col, int row, const char* msg) {
@@ -116,12 +163,134 @@ void lcdClearPrint2(const char* linha0, const char* linha1) {
 }
 
 // ============================================================================
-// 4. FUNÇÕES DOS DESAFIOS (executadas dentro das tasks)
+// 5. MOTOR DE EXECUÇÃO DA MÁQUINA DE ESTADOS (FSM)
+// ============================================================================
+
+void executar_acao(Acao a) {
+  String* msg = nullptr;
+
+  switch (a) {
+    case A_CONECTADO:
+      msg = new String(
+        "=====================================\n"
+        "  CONEXAO ESTABELECIDA COM SUCESSO!  \n"
+        "  Acompanhe o visor da caixa...      \n"
+        "=====================================\n"
+      );
+      xQueueSend(xFilaBT, &msg, 0);
+      mostrarTelaD1();
+      break;
+
+    case A_SUCESSO_D1:
+      lcdClearPrint2("  >> CORRETO! <<", " Proximo desafio");
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      break;
+
+    case A_ERRO_D1:
+      lcdClearPrint(0, 0, "  >> ERRADO! << ");
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      entradaD1 = "";
+      mostrarTelaD1();
+      break;
+
+    case A_SUCESSO_D2:
+      lcdClearPrint(0, 0, "Muito bem!");
+      for (int k = 0; k < 10; k++) {
+        for (int j = 0; j < 4; j++) digitalWrite(pinosLEDs[j], HIGH);
+        vTaskDelay(pdMS_TO_TICKS(250));
+        for (int j = 0; j < 4; j++) digitalWrite(pinosLEDs[j], LOW);
+        vTaskDelay(pdMS_TO_TICKS(250));
+      }
+      msg = new String(
+        "\n=====================================\n"
+        "  Os botões não podem mais te ajudar.\n"
+        "  Meus últimos segredos dormem na\n"
+        "  escuridão sob meus próprios pés.\n"
+        "  Tire-me do chão para acordá-los.\n"
+        "=====================================\n"
+      );
+      xQueueSend(xFilaBT, &msg, 0);
+      lcdClearPrint2(" Nao estou onde ", "  eu quero...   ");
+      break;
+
+    case A_ERRO_D2:
+      lcdClearPrint(0, 0, "Errou a ordem!");
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      iniciarJogoGenius();
+      break;
+
+    case A_SUCESSO_D3:
+      lcdClearPrint2("    Desafio     ", "    Concluido!   ");
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      
+      // Envia o desafio matemático de forma estrita na transição
+      msg = new String(
+        "---------------------------------------\n" +
+        EQUACAO_FIXA + "\n" +
+        "Digite a resposta no painel da caixa.\n" +
+        "---------------------------------------\n"
+      );
+      xQueueSend(xFilaBT, &msg, 0);
+      mostrarTelaD4();
+      break;
+
+    case A_ERRO_D3:
+      lcdPrint(0, 0, " Nao estou onde ");
+      lcdPrint(0, 1, "  eu quero...   ");
+      break;
+
+    case A_SUCESSO_D4:
+      lcdClearPrint(0, 0, " >> CORRETO! <<");
+      travaServo.write(180); // Abrir trinco
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      travaServo.write(90);
+
+      msg = new String("SUCESSO! CAIXA ABERTA.\nEla se fechará em 10 segundos.");
+      xQueueSend(xFilaBT, &msg, 0);
+      lcdClearPrint2(" CAIXA ABERTA!", "Fechando em 10s");
+
+      vTaskDelay(pdMS_TO_TICKS(10000)); // Aguarda 10 segundos aberta
+
+      lcdClearPrint(0, 0, " FECHANDO CAIXA!");
+      travaServo.write(0); // Fechar trinco
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      travaServo.write(90);
+
+      lcdClearPrint2(" JOGO FINALIZADO", " Pressione Reset");
+      break;
+
+    case A_ERRO_D4:
+      lcdClearPrint(0, 0, "  >> ERRADO! << ");
+      msg = new String("ERRO: Resposta incorreta. Tente de novo!");
+      xQueueSend(xFilaBT, &msg, 0);
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      entradaD4 = "";
+      mostrarTelaD4();
+      break;
+
+    default:
+      break;
+  }
+}
+
+void disparar_evento(Evento ev) {
+  xSemaphoreTake(xMutexEstado, portMAX_DELAY);
+  EstadoJogo atual = estadoAtual;
+  Transicao t = tabela[atual][ev];
+  estadoAtual = t.proximo;
+  xSemaphoreGive(xMutexEstado);
+  
+  // Execução de efeitos colaterais
+  executar_acao(t.acao); 
+}
+
+// ============================================================================
+// 6. FUNÇÕES DOS DESAFIOS (Gatilhos de Eventos)
 // ============================================================================
 
 // ----- Desafio 1: Senha -----
 void mostrarTelaD1() {
-  lcdClearPrint2("  DIGITE A SENHA", "    [_ _ _ _]   ");
+  lcdClearPrint2("   DIGITE A SENHA", "    [_ _ _ _]   ");
 }
 
 void processarTeclaD1(char tecla) {
@@ -137,17 +306,9 @@ void processarTeclaD1(char tecla) {
       vTaskDelay(pdMS_TO_TICKS(2000));
       mostrarTelaD1();
     } else if (entradaD1 == SENHA_CORRETA) {
-      lcdClearPrint2("  >> CORRETO! <<", " Proximo desafio");
-      vTaskDelay(pdMS_TO_TICKS(3000));
-
-      xSemaphoreTake(xMutexEstado, portMAX_DELAY);
-      estadoAtual = DESAFIO_2_GENIUS;
-      xSemaphoreGive(xMutexEstado);
+      disparar_evento(EV_SUCESSO);
     } else {
-      lcdClearPrint(0, 0, "  >> ERRADO! << ");
-      vTaskDelay(pdMS_TO_TICKS(2000));
-      entradaD1 = "";
-      mostrarTelaD1();
+      disparar_evento(EV_FALHA);
     }
     return;
   }
@@ -193,40 +354,11 @@ void verificarBotaoGenius() {
 
       if (i == sequenciaGerada[passoAtualJogador]) {
         passoAtualJogador++;
-
         if (passoAtualJogador >= TAMANHO_SEQUENCIA) {
-          lcdClearPrint(0, 0, "Muito bem!");
-
-          // Efeito de vitória
-          for (int k = 0; k < 10; k++) {
-            for (int j = 0; j < 4; j++) digitalWrite(pinosLEDs[j], HIGH);
-            vTaskDelay(pdMS_TO_TICKS(250));
-            for (int j = 0; j < 4; j++) digitalWrite(pinosLEDs[j], LOW);
-            vTaskDelay(pdMS_TO_TICKS(250));
-          }
-
-          // Envia pista via BT (enfileirado para TaskBluetooth)
-           String* msg = new String(
-            "\n=====================================\n"
-            "  Os botões não podem mais te ajudar.\n"
-            "  Meus últimos segredos dormem na\n"
-            "  escuridão sob meus próprios pés.\n"
-            "  Tire-me do chão para acordá-los.\n"
-            "=====================================\n"
-          );
-          xQueueSend(xFilaBT, &msg, 0);
-
-          xSemaphoreTake(xMutexEstado, portMAX_DELAY);
-          estadoAtual = DESAFIO_3_ULTRASSOM;
-          xSemaphoreGive(xMutexEstado);
-
-          // 🔹 MENSAGEM ALTERADA 1: Transição do Genius para o Ultrassom
-          lcdClearPrint2(" Nao estou onde ", "  eu quero...   ");
+          disparar_evento(EV_SUCESSO);
         }
       } else {
-        lcdClearPrint(0, 0, "Errou a ordem!");
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        iniciarJogoGenius();
+        disparar_evento(EV_FALHA);
       }
       break;
     }
@@ -241,37 +373,26 @@ void processarUltrassom() {
   delayMicroseconds(10);
   digitalWrite(TRIG_PIN, LOW);
 
-  long duracao = pulseIn(ECHO_PIN, HIGH, 30000); // timeout 30 ms
+  long duracao = pulseIn(ECHO_PIN, HIGH, 30000); 
   float dist   = duracao * 0.034f / 2.0f;
 
   if (dist >= DISTANCIA_MIN && dist <= DISTANCIA_MAX) {
     if (!contandoTempoUltra) {
       tickInicioUltra    = xTaskGetTickCount();
       contandoTempoUltra = true;
-      // 🔹 MENSAGEM ALTERADA 2: Objeto no raio correto
       lcdPrint(0, 0, "   Alvo Visto   ");
-      lcdPrint(0, 1, "  segure ai...  ");
+      lcdPrint(0, 1, "   segure ai... ");
     } else if ((xTaskGetTickCount() - tickInicioUltra) >= TICKS_ALVO) {
-      // 🔹 MENSAGEM ALTERADA 3: Desafio concluído em duas linhas
-      lcdClearPrint2("    Desafio     ", "   Concluido!   ");
-      vTaskDelay(pdMS_TO_TICKS(3000));
-
-      xSemaphoreTake(xMutexEstado, portMAX_DELAY);
-      estadoAtual = DESAFIO_4_EQUACAO;
-      xSemaphoreGive(xMutexEstado);
-
-      xSemaphoreTake(xMutexLCD, portMAX_DELAY);
-      lcd.clear();
-      lcd.setCursor(0, 0); lcd.print("Desafio Final!  ");
-      lcd.setCursor(0, 1); lcd.print("Resposta: ___");
-      xSemaphoreGive(xMutexLCD);
+      disparar_evento(EV_SUCESSO);
     }
   } else {
-    contandoTempoUltra = false;
-    // 🔹 MENSAGEM ALTERADA 4: Objeto fora do raio
-    // Dividido em duas linhas para caber perfeitamente no 16x2 sem piscar
-    lcdPrint(0, 0, " Nao estou onde ");
-    lcdPrint(0, 1, "  eu quero...   ");
+    if (contandoTempoUltra) {
+      contandoTempoUltra = false;
+      disparar_evento(EV_FALHA); 
+    } else {
+      lcdPrint(0, 0, " Nao estou onde ");
+      lcdPrint(0, 1, "  eu quero...   ");
+    }
   }
 }
 
@@ -294,40 +415,9 @@ void processarTeclaD4(char tecla) {
 
   if (tecla == '#') {
     if (entradaD4 == RESPOSTA_CORRETA) {
-      lcdClearPrint(0, 0, " >> CORRETO! <<");
-      
-      // 1. Gira em velocidade máxima num sentido para ABRIR
-      travaServo.write(180);
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      travaServo.write(90); // Para o motor no ponto morto
-
-      String* msg = new String("SUCESSO! CAIXA ABERTA.\nEla se fechará em 10 segundos.");
-      xQueueSend(xFilaBT, &msg, 0);
-
-      lcdClearPrint2(" CAIXA ABERTA!", "Fechando em 10s");
-
-      // 2. Aguarda os 10 segundos com a caixa aberta
-      vTaskDelay(pdMS_TO_TICKS(10000));
-
-      lcdClearPrint(0, 0, " FECHANDO CAIXA!");
-      
-      // 3. Gira em velocidade máxima no sentido OPOSTO para FECHAR
-      travaServo.write(0); 
-      vTaskDelay(pdMS_TO_TICKS(1000)); // Tempo idêntico ao de abertura
-      travaServo.write(90); // Para o motor
-
-      lcdClearPrint2(" JOGO FINALIZADO", " Pressione Reset");
-
-      xSemaphoreTake(xMutexEstado, portMAX_DELAY);
-      estadoAtual = VITORIA_FINAL;
-      xSemaphoreGive(xMutexEstado);
+      disparar_evento(EV_SUCESSO);
     } else {
-      lcdClearPrint(0, 0, "  >> ERRADO! << ");
-      String* msg = new String("ERRO: Resposta incorreta. Tente de novo!");
-      xQueueSend(xFilaBT, &msg, 0);
-      vTaskDelay(pdMS_TO_TICKS(2000));
-      entradaD4 = "";
-      mostrarTelaD4();
+      disparar_evento(EV_FALHA);
     }
     return;
   }
@@ -344,7 +434,7 @@ void processarTeclaD4(char tecla) {
 }
 
 // ============================================================================
-// 5. TASKS FREERTOS
+// 7. TASKS FREERTOS
 // ============================================================================
 
 void TaskTeclado(void* pvParameters) {
@@ -353,26 +443,14 @@ void TaskTeclado(void* pvParameters) {
     if (tecla != NO_KEY) {
       xQueueSend(xFilaTeclado, &tecla, 0);
     }
-    vTaskDelay(pdMS_TO_TICKS(20)); // debounce suave
+    vTaskDelay(pdMS_TO_TICKS(20)); 
   }
 }
 
 void TaskJogo(void* pvParameters) {
   while (true) {
     if (SerialBT.connected()) {
-      String* msg = new String(
-        "=====================================\n"
-        "  CONEXAO ESTABELECIDA COM SUCESSO!  \n"
-        "  Acompanhe o visor da caixa...      \n"
-        "=====================================\n"
-      );
-      xQueueSend(xFilaBT, &msg, 0);
-
-      xSemaphoreTake(xMutexEstado, portMAX_DELAY);
-      estadoAtual = DESAFIO_1_SENHA;
-      xSemaphoreGive(xMutexEstado);
-
-      mostrarTelaD1();
+      disparar_evento(EV_CONECTADO);
       break;
     }
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -401,18 +479,6 @@ void TaskJogo(void* pvParameters) {
         break;
 
       case DESAFIO_4_EQUACAO:
-        if (!desafioEnviadoBT && SerialBT.connected()) {
-          String* msg = new String(
-            "---------------------------------------\n" +
-            EQUACAO_FIXA + "\n" +
-            "Digite a resposta no painel da caixa.\n"
-            "---------------------------------------\n"
-          );
-          xQueueSend(xFilaBT, &msg, 0);
-          desafioEnviadoBT = true;
-        } else if (!SerialBT.connected()) {
-          desafioEnviadoBT = false;
-        }
         if (temTecla) processarTeclaD4(tecla);
         break;
 
@@ -423,7 +489,6 @@ void TaskJogo(void* pvParameters) {
       default:
         break;
     }
-
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -459,7 +524,7 @@ void TaskBluetooth(void* pvParameters) {
 }
 
 // ============================================================================
-// 6. SETUP E LOOP
+// 8. SETUP E LOOP
 // ============================================================================
 
 void setup() {
@@ -512,5 +577,7 @@ void setup() {
 }
 
 void loop() {
+  // Deleta a task de loop padrão do Arduino para economizar recursos,
+  // dado que a arquitetura roda puramente nas Tasks criadas no setup.
   vTaskDelete(NULL); 
 }
